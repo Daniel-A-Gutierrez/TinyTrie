@@ -7,6 +7,687 @@ The most recent top level entries are towards the top.
 
 moved verbatim from crates/doa/notes/devlog.md 2026-10-27, block-substrate sections only.
 
+# Archive - Recursive vs Clustered
+recursive archive for composite types bounds on all the fields also being archive
+each gets its own allocation from the block.
+if any fail we need to roll back all of them.
+each results in a full H ptr in the handle and 2 bytes on the heap per alloc.
+
+inlining makes it 1 allocation per handle. That means the outermost function necessarily behaves differently from the fields. 
+Perhaps a branch in archive, perhaps a different trait. 
+heap_size is unreliable here, we'd need size and handle::size. 
+reason : Vec<u32> - vec needs to go thru each item and ask it its size, if we set heap_size to 0 on stack native types itd be wrong. 
+So how do i decide what goes in the handle and what goes on the heap? 
+Manual tagging? How...
+
+We dont recur. 
+Vec<T> returns <T as Archive>::size() * self.len() , it doesnt ask each item. 
+Nah, 2 impls. one where T is sized and one where T is ?Sized, which i believe is the case for &str. 
+In the ?Sized case we ask each item its size, in the Sized case we multiply. 
+
+Perhaps archive doesnt take a &Block, and just takes a &mut[u8].
+we have Block::archive(&mut self, &T : Archive) -> T::Handle
+thats the outermost function that uses alloc, does size checking, gets a &mut[u8] to store T's heap data in, and gives that to T.archive(slot : &mut[u8]) 
+
+so we can recur.
+
+Archive supports size() and archive(). size() is also recursive of course. 
+now, how do we build the handle? Its easier if we pretend everything goes on the heap. 
+cant do that though...
+
+at the top level, we need to call size() on each field we want to put on the heap, and add them up, then call archive on each in succession on a slice of the allocation.
+
+so that cant be done in a one-size-fits-all block::archive fn.
+
+question - what if one composite type stores a vec of another? 
+
+idk for now but thats a case for composite types not being archive, and instead being something else. 
+
+fundamentally archive needs to not just dump everything into a space on the heap, but put data in either the heap or the handle depending on both context and the item type. 
+
+Maybe we require it to be specified by an attribute macro.
+Concretely, the 'key' associated type and key(&self)->&Key fn is the handle. 
+The fields that comprise the key are marked by an attribute macro if the derive fn is used, and live on the stack. 
+
+The key fields have to be archive, and their View type has to be Sized. 
+The key type is what we call handle. the field names match, so key.a == base.a ; 
+Ugh no cuz we can sort by string keys but those have to live on the heap. 
+
+But bounding on View::Sized is good. 
+So IF field::view is marked with key and if its Sized, the handle gets it. 
+The handle gets a u16 if its ?sized. 
+
+so it goes in the handle as its native type if its marked key and Sized, or its Sized and size <= sizeof(u16)*2
+otherwise it goes in the handle as a u16 ptr to a point on the heap, even if its a fixed size type.
+
+impl trait Composite {
+    type Handle = CompositeHandle;
+    type Offsets : const usize = //number of fields that are stored on the heap - 1;
+    fn size(&self) -> (sum,[u16;Offsets]) {
+        let mut sum = 0;
+        let mut i = 0;
+        let offsets = [0;Offsets];
+        for $field in self {
+            if field as archive::View is Sized && etc.
+                continue
+            let size = field.size()
+            else sum += size;
+            offsets[i] = size;
+            i+=1;
+        }
+        return sum
+    }
+    fn archive(&self,&mut block) -> Handle {
+        let (size,layout) = self.size();
+        let h : H = block.alloc(size);
+        let bytes = block.deref(&mut h);
+        $(for $field in composite) {
+            let __$field;
+        }
+        let mut i = 0;
+        for field in Self {
+            if self.field as archive::View is Sized && key etc..
+                __$field = self.field;
+            else 
+                self.$field.archive(bytes[offset[i] as usize..]);
+                __$field = offset[i]
+        }
+        let handle = Self::Handle { base : h, $field1, $field2, $field3...}
+        return handle;
+    }
+}
+
+so its a compile error if a field of the composite struct isnt archive, and composite itself isnt archive even though it functions similarly. 
+
+furthermore, perhaps... perhaps just dumping a plain primitive into the block as a datatype shouldnt be possible. 
+
+Something needs to make the decision of where the archive's data ends up - in a handle, or in the heap. 
+Archive itself doesnt have the context for that. 
+It could be inside a Vec<T>, or in a Composite, or not. 
+
+In that case, perhaps i should rename Archive to Primitive, then make Archive the consumer facing trait instead of composite. 
+
+Archive then doesnt define a handle type.
+Also the relHandle thing is ugly, just have a newtype R(u16);
+
+New Archive's job is to decide what goes in the handle and what goes in the heap, allocate using the block, build the handle, etc. 
+
+Primitives job is just to report the size of the type's data, save it into a &mut[u8] given to it, and load itself from a (potentially unaligned) &[u8] to a view.
+
+
+# Back to it
+been a bit
+i want to inform the next steps based on some simple benchmarks. 
+to benchmark we have to build
+i think the flow can be as follows 
+
+start with rust std type, say a string s.
+archive s with block as a specified type
+    check if theres space
+    find a spot
+    copy the data to that spot
+    return a heap handle, containing a unique relative heap pointer to the heap allocation
+do something with the heap handle.
+it can be inserted on the stack to get a unique stack handle.
+stack handles can be used to pop off or extend a stack allocation. 
+
+pointers are thin - the allocation size is stored as a prefix to the heap allocation in the block, and for stack the type must be sized, the pointer is generic over the thing it points to. 
+
+to simplify the *check if theres space first, get position hint, then insert* path from before to something simpler, lets just have alloc be alloc(len) -> Result<(H,cap)> . H is our heap unique pointer which stores the offset to the allocation start relative to the end of the block.
+
+the archive type's archive fn then utilizes that H to construct a handle and returns that. 
+
+an obvious problem is - what if the heap has space, but the stack doesnt after the heap grows? 
+I think the consumer has to bite the bullet and immediately free the heap allocation in that case. 
+
+so then the interface 
+
+## Core Interface 
+fn alloc(len) -> Result<(H,cap),AllocError>
+fn free(H) -> ()
+fn realloc(H) -> Result<(H,cap),AllocError>
+fn push<T: Sized>(T) -> Result<S<T>, PushError> 
+fn pop<T>(S<T>) -> Result<T, PopError>
+fn extend<T : Sized, N1 : const usize, N2 : const usize>(S<[T;N1]>) -> Result<S<T;N2>, ExtendError>
+fn shrink<T : Sized, N1 : const usize, N2 : const usize>(S<[T;N2]>) -> Result<S<T;N1>, ShrinkError>
+
+//would be nice to define a trait for H and S to impl to collapse these 4 fns into 2
+fn deref_h(&self, &H) -> &[u8]
+fn deref_s(&self, &S<T>) -> &T
+fn deref_mut_h(&self, &mut H) -> &mut [u8]
+fn deref_mut_s(&self, &mut S<T>) -> &T
+
+i was going through and adding self to the various block methods and i realized, each unique ptr should
+probably come in a cell or something no? So they can be deref'ed and mutated individually without having to have a &mut block. 
+
+i dont want to synchronize the allocator so pushing/popping/alloc/free still get &mut self, but not item reads/mutates. 
+
+## Archive over top of that
+
+a handle for a type that has 4 strings needs 1 H and 4 relative pointers to positions within the allocation, to the start of each string. Potentially capacities too. 
+
+struct StrHandle {
+    h : H,
+    len : u16
+}
+
+struct RelStrHandle {
+    r : u16,
+}
+
+struct StrHandle4 {
+    base : StrHandle,
+    field1 : ()
+    field2 : RelStrHandle
+    field3 : RelStrHandle
+    field4 : RelStrHandle
+}
+
+trait Archive {
+    type Handle;
+    type RelHandle;
+    type View;
+    const bool Heap;
+    fn heap_size(&self)->usize;
+    fn archive(&self, &mut block) -> Result<Handle>;
+    fn delete(Handle, &mut block) -> Result<()>;
+    fn view(&[u8])-> & View;
+    fn view_mut(&mut [u8])-> &mut View;
+}
+
+the relative offset thing is an optimization implemented by archive to reduce the amount of allocs/frees when inserting something into the block. Its not intrinsic to the block, R is not a block native thing necessarily, theres no deref_relative. 
+
+we could have 
+trait Handle {
+    type Parent;
+    fn base(&self) -> Option<(H,len)>
+}
+
+then in the derive for strhandle4
+
+impl Handle for StrHandle4{
+    type Parent = Str4;
+    fn base(&self) -> Option<(H,len)> { Some(self.base.h, self.base.len) }
+}
+
+## Derive Macro Stuff
+
+impl StrHandle4{
+    fn field1(&self, &block)->{ block.deref_heap(self.base())[0..self.base().len][0..self.field2] }
+    fn field2(&self, &block)->{ block.deref_heap(self.base())[0..self.base().len][self.field2..self.field3]}
+    fn field3(&self, &block)->{ block.deref_heap(self.base())[0..self.base().len][self.field3..self.field4] }
+    fn field4(&self, &block)->{ block.deref_heap(self.base())[0..self.base().len][self.field4..] }
+}
+
+it gets more complex when a composite type contains both sized and unsized data.
+we need to be able to list the fields of the struct and tell if FieldN as Archive :: Heap == True. 
+
+struct Mixed {
+    price : i32,
+    name : String,
+    quantity : u32,
+    upn : String
+}
+
+//sort heap fields, map archive types to corresponding handles
+//each field must be archive
+//this may have to be done by a build script. 
+struct MixedHandle {
+    name : StrHandle,
+    upn : RelStrHandle
+    price : i32,
+    quantity : u32
+}
+
+we could maybe improve that by sorting the fields where Heap==True to the front/top of the definition. 
+Any non-heap field just returns &self.field.
+
+impl StrHandle4{
+    fn field1(&self, &block)-> <$field1::Parent as Archive>::View{ 
+        if <$field1::Parent as Archive>::Heap {
+            if <$field2::Parent as Archive>::Heap {
+                <$field1::Parent as Archive>::view(
+                    //0..self.field1 because field 1 is implicitly the base since we're packed. 
+                    block.deref_heap(self.base())[0..self.base().len][0..self.field2] 
+                )
+            }
+            else {
+                <$field1::Parent as Archive>::view(
+                    block.deref_heap(self.base())[0..self.base().len]
+                )
+            }
+        }
+        else {
+            MixedHandle.$field1;
+        }
+    }
+    //then equivalent for field1_mut, field2, etc. 
+}
+
+with that , handle.fieldname(&block)->&View, which can be used for comparisons/sorting/whatever other stuff view supports with normal rust traits, no need for duplication since the lifetime of view is tied to the lifetime of the block.
+
+Do i need unsafe cell or something like that for block.deref_x? 
+# Next Steps
+
+wondering if all this effort to zero the padding is worth it over just packing the structs and doing 
+unaligned reads. if its packed then we dont have to care about where stuff gets dumped in the stack and heap right? 
+
+Gonna make a new crate from scratch, call it block2.
+
+we'll have a 
+#[repr(Packed)] struct<T> Packed(T);
+that contains our stored data. 
+
+trait Archive2 {
+    type Handle;
+    fn archive(&self, alloc
+}
+
+hold up, instead of the rollback + scattered allocs from before, I want a handle's heap allocation to 
+be one continuous packed chunk. That way freeing a handle is simple and our chunks run large. 
+so we need to be able to ask the type first, 'whats the size of heap allocation that you need', then ask the allocator 'where can i find a space of that size', then finally 'heres a thing of that size, insert it'. the path has to be fallible so that we can fail early before mutating the heap. 
+
+so archive needs
+
+trait Archive2 {
+    type Handle;
+    fn heap_size(&self);
+    fn archive(&self, &mut allocator) -> Result<Handle>
+    fn delete(Handle, &mut allocator) //panic on failure
+}
+
+trait PackedAllocator {
+    fn try_find_space(&self, size) -> Result<Hint<'_>,CapErr>
+    fn alloc(hint, &u8) -> H<T>  
+    fn try_alloc(&mut self, &u8) -> Result<H<T>, CapErr>
+}
+
+getting rid of the 'heap' const makes a potential interesting optimization - if theres fixed sized fields that we dont care about for ordering the handles, we can shift them off onto the heap to improve the density of a search structure. not going to pursue that yet but its an idea i wanted to write down.
+
+[align(4096)]
+struct Block {
+    header : BlockHeader, //size 16
+    data : [u8;4080]
+}
+
+lets think about the layout of a handle then. 
+
+say we have a simple string :
+
+StrHandle {
+    ptr : H<T>
+    len : u16
+}
+
+or going by the stuff below its just a FatH<u8>
+
+then what about 
+
+#[derive(Archive)]
+struct TwoStrings {
+    a : String,
+    b : String
+}
+
+struct TwoStringsHandle {
+    base : FatH<T>,
+    a : off,
+    b : off, 
+}
+
+raised concern : inlining. The heap-free-tree requires 6 bytes for a free slot so thats the minimum allocation size. Is that per field or per handle now? could maybe get away with 2 for a forward linked list. 
+
+well lets think about code that say, compares the stored strings. 
+first it compares a so it wants A to be a handle
+if its a union it at least needs its length, otherwise a discriminating bit. 
+
+so i think it needs handles all the way down, individually comparable. 
+not like we save any space with base-relative offsets anyway. 
+
+so release what, takes a pointer to the start of the handle's allocation and its size, checks if its adjacent to a free slot (somehow?) then puts it in the free tree.
+
+ok well, comparison between 2 T by default is element-wise. 
+naively its 
+self.a.cmp(other.a), 
+self.b.cmp(other.b) 
+
+when theyre inside the block its 
+self.a.icmp(&block, other.a) or 
+block.cmp(handle, k) 
+
+its gross a bit how block has to infect every function signature, whatever i guess. 
+i dont think these methods belong on block though, they belong on handle.
+
+I guess the question is 
+
+## Does a composed handle contain its subtypes handles or a different means
+
+a composite handle can either just store handles for all its fields, or it can provide functions like
+view_a(), view_b() and use those for comparison against T. 
+In the latter case its basically RLE, stores a base ptr
+the views need a len()...
+ 
+nah this is ugly and stupid. 
+
+free will have to just reuse heap_size() on itself to know how much to free... but if the first value is inlined... we cant assume the first field is on the heap even if it could be. 
+so heap_ptr() has to be a field on Handle, returning an Option<FatH<T>>. 
+the 'base' is just the ptr to the first heap stored field in the handle. 
+
+so Handle needs a trait too 
+
+trait Handle<E> {
+    type View;
+    fn len(&self) -> u16
+    fn ptr(&self) -> Option<H<E>>
+    fn preview(&self) -> Self::View
+}
+
+then when a composite type impls handle on its handle, ptr gathers up the ptrs of its fields, 
+filters for the ones that are some, sums those and thats its heap size.
+
+when it wants its base ptr, it does the same thing but takes the first some.
+
+actually does handle have to exist, or can archive just enforce that its members are also archive? 
+
+composite types need those fns too , theyre just simpler on primitive types. 
+
+So settling on composed handles contain handles of primitive types. 
+
+## The Allocator Free-list type structure
+log(n) lookup by size
+composite handles free once
+exclusive pointers dont mutably alias.
+
+shit. 
+If each handle owns a continuous block that its children reside in...no. 
+free continuous? 
+i dont want a struct to have to do 'free' for each field, i want it to do it once and have the whole allocation be continuous. 
+a base pointer is necessary isnt it?
+if our min is 6 and we ask for 9, it should give us 12 because the trailing 3 is unusable and doesnt fit in the free-list or free-tree. so then, we cant calculate the heap len from the len of the constituent elements. 
+we can store the allocation len on the heap though. 
+have it be a 2 byte prefix before the data, thats pointed at by H<T>. 
+
+so with that length prefix, FatH<T> and FatS<T> are just types, they dont store the length. All allocations have to be prefixed with the length of the allocation. 
+
+why does the stack have to contain that actually? Theres no stack minimum size. 
+actually then, theres no point in FatH<T> at all anymore right? The handle just stores its len, whereas the heap prefix stores the byte capacity. 
+
+the stack is dense, so no prefixes. 
+FatS<T> storing capacity is fine id say. 
+then  it can be used for reallocation more easily.
+
+So then, an archive type queries itself for how much heap space it needs, we alloc that amount, get a base ptr back. 
+
+all the fields within it now store relative pointers, a different type which cant be used for dropping and freeing, and require the base ptr + block to deref. 
+
+Note - im making a bit of an assumption of immutability of the stored heap data here. 
+
+Rel<T> , H, S<T>,
+
+struct CompositeHandle {
+    base : H,
+    str_a : StrHandle // { len,  Rel<u8> }
+    str_b : StrHandle 
+}
+
+come to think of it, isnt the benefit of inlining heavily mitigated by the access pattern? Everything's close together, not scattered across pages. may as well fit more in by halving the size to 4 no?
+if i wanted it tight i could do a 2 character prefix, thatd be something...
+
+so what does that really buy me tho, not being able to free individual fields out of a struct? 
+I dont think thats worth it, handles would already have to get moved out for free, which cant be done from a reference, so Rel<T> dies, we stick with just H<T>. not like Rel is smaller. 
+
+well actually , deref relative has to be done right? 
+H points to something with a prefix, Rel<T> points to something inside another allocation, they are kinda distinct. 
+
+thatd be another type of handle. dont like it. 
+
+it does save space though. if everything shares 1 allocation. less prefixes.
+
+so thatd make it 
+
+trait Archive {
+    type Handle
+    type RelHandle
+    type View
+    ...
+}
+
+The composite types use the T's relhandle instead of its handle.
+Handle for composed types contains a base_ptr : H<T>, and each field is whatever their relhandle is. 
+
+ugh, fine. 
+
+each heap allocation is 2 bytes + len.
+each relhandle is again 2 bytes, plus possibly a len and a cap, leave that for different types tho.
+Array<T> is just Rel + Len, Vec<T> is Rel + Len + Cap  
+
+## OK free tree
+
+adjacent free slots need to be joinable
+we need to be able to find a well sized slot in Log(Free) time
+so if each slot starts out as
+[len,prev,next]| [LEN ZERO BYTES]
+
+actually, i know the max size is u16::MAX, or Block.size()
+How about we just construct an appropriately sized tail. 
+if our blocks size is say, 1024, log2(1024/2) = 9, so our tail has 9 list 'heads'.
+each is an Option<nonzerou16> pointing to a node in a freelist.
+We know the length of the free slot by which list it was part of. 
+Our minimum heap alloc size is now 2 bytes, each entry just stores 'next'. 
+When we free something, we get the min log2(heap_size) , and drop it at the head of the appropriate slot, O(1). 
+
+So, since theres no prefixes, a handle has to know its heap size again, but not the exact number of bytes - we assume thats just the size rounded up to a power of 2. 
+
+so the base pointer now needs to store its heap capacity. faster than iterating through its fields.
+and if rel is a separate type anyway, H<T> instead becomes H{ptr,cap}, O(1) free and O(1) alloc, with the potential to go down to 50% waste. 
+
+oh also, the cap is in 'words' , which is 2 bytes for a block, since thats the minimum heap allocation size anyway. also we dont need to spend space on prefixes. 
+
+so block anatomy : 
+
+HEADER : [stack, heap, cap, ptr]
+STACK
+HEAP
+TAIL [Option<nonzerou16> ; Log2(cap/word_size)]
+
+then H<T> (the base ptr type) becomes
+{cap, ptr}
+A string handle may store len in addition to cap, making it 6 bytes. 
+If i move the cap back to the heap, the min allocation becomes 4 bytes, but who cares, the handle structure gets much denser. 
+
+So *live* nodes get 2 byte prefixes, but *free* nodes dont. a 2 byte free slot might be 4 bytes in total, 2 arent usable because they store the allocation size when its live, or the next slot when its not, and None / 0 when its the tail. 
+
+one issue - the tail cant grow, itd throw off the relative offsets of all the H<T>... unless they factor in the tail size. 
+
+Lets just preset the tail size to 28 bytes then. 14 entries , since our minimum slot size is 4 bytes, thats the most slots we could fit in a block. 
+
+so that makes allocating and freeing O(1), and keeps cap off the stack. 
+
+
+# Summary of the below : 
+applying ownership concepts to data held by block by bounding T on archive
+handles gets split into S<T>, FatS<T>, H<T>, FatH<T> 
+fat pointers point at arrays of T with a not-compile-time-constant length. 
+All are exclusive pointers, they own the data they point at
+alloc is crate pub, Archive types use it to implement their archive fn. 
+unsafecell used to allow interior mutability of data stored in a block referenced by Exclusive Pointers.
+anything that modifies the block header requires a &mut Block tho.
+stack operations to merge S<T> and FatS<T> so long as theyre adjacent and T types match (So T: Any).
+Everything in a block's heap is owned by something in the blocks stack, block.alloc not accessible to consumers, its used by T in its archive impl to make a handle and to free itself. 
+Interface functions take &S<T> ,&mut S<T>, S<T> to leverage the borrow checker appropriately. 
+Handles are manual drop, and they should never be unless its in block.free(handle).
+
+# Reacquanting
+Moved, have to reread, may as well review.
+
+previous recollection : 
+data types implement archive, which reallocates them into a blocks memory space
+the archive function recursively allocates and frees a list of known data types, and a derive macro implements archive for types composed of archive types
+    - how is that test done? 
+padding has to be zero'd for archive types, to prevent data leakage
+alignment and sizing has to be calculated too
+a pointer S<T> or H<T> is given back, to either the heap or the stack
+that pointer can be used to dereference a T from the block safely
+the pointer should be consumed by free, which recursively frees the associated memory. 
+
+i think right now the allocator just uses a free list for O(n) allocation
+was considering a free-tree with a minimum alloc size of 8 bytes, using 2 byte 'words' - size, left, right. 
+
+i have a concern about the write endurance tax of the system. 
+
+maybe a bloom filter + index combo can be used to keep the entire index in memory, and only load blocks when necessary. 
+
+## instincts before rereading
+a cleaner interface for the allocator would be good. 
+are the pointers all (pos,len)?
+
+## rereading - 
+handle yup all (pos,len)
+
+### block.rs
+block - why is there a max align? 
+also it still stores a vec of holes and frees, thats not good. not zerocopy.
+or well its a lazy option for holes at least, and the other one is test only.
+88-90 needs an example for the code at the top of new, its non-obvious
+
+from record is maybe not the best name - 
+from_bytes is maybe better
+i notice it allocs and copies.
+copy_from_bytes maybe? 
+
+grow's comments need to better explain the data movement thats happening.
+had to read realloc's doc to know that it gives back null when the realloc is in place. 
+descriptive names for the calculated offsets would go a ways towards readability, after reading ill have the ai ask me for names.
+
+these block comments are hard to read, use formatting like bulletted lists to categorize information, 
+and start new sentences on new lines...
+
+im curious about testing different strategies for allocation / freelist handling, id like to make block generic over that to test some things out without having to copy paste a ton. 
+
+### archive.rs
+archive is mostly fine but i have ideas about the unergonomic ownership
+
+basically the problem is that a pointer can be minted by one block and used by another. 
+another is the way the stack grows and shrinks
+maybe 2 S<T> can be 'conjoined' if theyre adjacent and the types match? 
+
+then the stack just gives back T and the user can try conjoining them, as long as nothing else has 
+been pushed onto the stack it should work, and the check keeps the user from accidentally including BS bytes into their stack arrays.
+
+what if we follow this discipline : 
+block stack owns refs to block heap
+block owner owns refs to block stack
+where does the block even return S<T>? 
+
+basically anywhere something is inserted to the stack, it returns S<T>. 
+S<T> itself is off+len. 
+if it contained a ref to the block the block couldnt be mutated in the future. 
+maybe with unsafecell? 
+so then does popping the stack require the S<T> that points to the end of the stack, or the last thing put in? 
+i suppose its interior mutability, the block allows itself to be mutated through S<T> and H<T> without itself requiring a &mut for those ops. 
+H<T> access is safe because its only done internally...? somehow? 
+S<T> access is only safe if one blocks S cant mutate anothers. 
+So S<T> has to carry a &block, then the block ops take a & and guarantee it matches &Self and synchronization.
+But that breaks S<T> on realloc. 
+Which makes a block NOT sync + send right? 
+if blocks take a uuid on creation, S<T> can contain that, and it can persist across reallocs.
+its ugly but it should work right? Or maybe i can just generate one within the block. 
+
+makes S<T> fat though. 
+could this be done with lifetimes? 
+
+I think S<T> should have a lifetime bound that makes sure that the block outlives it. 
+
+S<T> and H<T> NOT being clone or copy makes it so that theyre exclusive pointers, so having the block
+be an unsafe cell is ok right? 
+
+### usage
+
+block.archive returns a handle for T that internally stores H<T> right
+or no actually block has no concept of archive
+hmm
+
+i think i also have to accept that S<T> and H<T> used on the wrong block are bad reads or UB or whatever, no alloc stores a fingerprint on the pointers it hands back
+
+what would be nice is if there were a block version of various traits for doing stuff inline within the block. 
+
+cmp key was an old example of that. 
+
+can i borrow functionality from the borrow checker by impling functions like 
+
+fn get(&block, &S<T>), 
+fn set(&block, &mut S<T>), 
+fn swap(&block, &mut S<T>, &mut S<T>), 
+fn push(&mut block, T)->S<T> 
+fn pop(&mut block, S<T>) -> T
+fn concatenate(&block, S<A>, S<B>) -> S<A> //fails if theyre not adjacent or A!=B is different
+// fn alloc(&mut block, T) -> H<T>
+fn free(&mut block, H<T>), 
+
+things that modify the header require &mut, individual elements though are owned by their exclusive ptr. 
+
+or, we dont even allow alloc to outside consumers...
+fn archive(&mut block, &T) -> T::Handle
+fn delete(&mut block, T::Handle)
+fn materialize(&block, &T::Handle) -> &T
+
+archive internally uses alloc to save T types that heap alloc to the heap.
+Handle contains the S<T>
+useful for when a consumer like stack owns a stack array and wants to insert things to the heap but control where they end up in their stack array. 
+
+handle has to be a manually dropped type so it isnt accidentally freed.
+
+i guess my internal conflict is over this : 
+is any T acceptable, or only T that are archive? 
+because T has to be archive to enforce the invariant that H<T>'s are only referenced by items in the block's own stack. 
+
+also how do we handle arrays in this? 
+why overcomplicate it. 
+right now all the exclusive ptrs contain len cuz why not. 
+2 kinds should exist, slim ptrs and fat ptrs. 
+Can they be represented as S<T> and S<(T,u16)> , H<T> and H<(T,u16)>? 
+S<T> and FatS<T>, H<T> and FatH<T>. 
+Or `Array<S<T>>` and `Array<H<T>>`?
+
+### archive as a bound or not 
+ok lets explore the 2 paths 
+NOT: implementors freely heap allocate , may not even use stack. 
+WITH : all pointers into heap live in block, but pointers into stack still live off block. 
+
+NOT : implementors can define custom types and impl them into block
+WITH : we define primitive types like arrays, strings, and rust's basic types, consumers use those. 
+
+NOT : comparisons and operations are done by materializing the view and using the constructed type
+WITH : comparisons and ops can be done by directly utilizing &S<T> with block as a carrier. 
+
+does doing it *allow* me to do anything, what does it *dissallow*? 
+
+i already have to use custom types that impl a trait to prevent non-zero-padded types so how much complexity am i really adding? 
+
+if i have the guarantee i can treat &S<T> as an owned T, entirely self contained within this block, which is the point of the blocks in the first place. 
+
+i think its overall a good guarantee to make, so i think ill move forward with archive as a bound.
+
+rust's overall approach is 'leaks arent UB', but i think i'll have handles require manual drop afterall. 
+
+so the stack needs
+
+fn push_slice<T>(len) -> FatS<MaybeUninit<T>>
+fn extend_slice<T>(FatS<T>, len) -> Result<FatS<T>,CapErr>
+fn shrink_slice etc. 
+fn stack_slice<T>(&FatS<T>) -> &[T::Handle]
+
+MaybeUninit<T> probably needs a special impl to map to &[MaybeUninit<T::Handle>] instead of 
+&[MaybeUninit<T>::Handle]
+
+or maybe maybeuninit is against the 'zero padding' policy, we'd accidentally leak stuff potentially.
+
+### S<T> as &T, Handle, View, etc. 
+for supported inlining stuff, like comparison, we have InlineOrd or InlinePartialOrd
+for unsupported stuff S<T> has to be made into a view (&block, S<T>) or materialized. 
+
+
+
 # Review instructions after feedback
 
 send checks out but block is definitely not sync, get rid of that impl, other things will use this crate besides stack and stacks.

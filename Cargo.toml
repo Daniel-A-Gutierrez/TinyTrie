@@ -5,7 +5,7 @@ members = [
     "crates/poly-trie",
     "crates/benches", "crates/arrays", "crates/doa", "crates/block_splitting",
     "crates/block",
-    "crates/block-derive",
+    "crates/block-derive", "crates/block16",
 ]
 resolver = "2"
 
